@@ -48,6 +48,49 @@ interface Rect {
 
 type CaptureMode = "region" | "window" | "fullscreen"
 type AnnotTool = "none" | "arrow" | "rect" | "highlight" | "blur" | "text"
+type ResizeHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "move"
+
+function hitTestSelection(x: number, y: number, sel: Rect): ResizeHandle | null {
+  const pad = 8
+  const nearLeft = Math.abs(x - sel.x) <= pad
+  const nearRight = Math.abs(x - (sel.x + sel.w)) <= pad
+  const nearTop = Math.abs(y - sel.y) <= pad
+  const nearBottom = Math.abs(y - (sel.y + sel.h)) <= pad
+  const inX = x >= sel.x - pad && x <= sel.x + sel.w + pad
+  const inY = y >= sel.y - pad && y <= sel.y + sel.h + pad
+
+  if (nearLeft && nearTop) return "nw"
+  if (nearRight && nearTop) return "ne"
+  if (nearRight && nearBottom) return "se"
+  if (nearLeft && nearBottom) return "sw"
+  if (nearTop && inX) return "n"
+  if (nearBottom && inX) return "s"
+  if (nearLeft && inY) return "w"
+  if (nearRight && inY) return "e"
+  if (x >= sel.x && x <= sel.x + sel.w && y >= sel.y && y <= sel.y + sel.h) return "move"
+  return null
+}
+
+function cursorForHandle(h: ResizeHandle | null): string {
+  switch (h) {
+    case "nw":
+    case "se":
+      return "cursor-nwse-resize"
+    case "ne":
+    case "sw":
+      return "cursor-nesw-resize"
+    case "n":
+    case "s":
+      return "cursor-ns-resize"
+    case "e":
+    case "w":
+      return "cursor-ew-resize"
+    case "move":
+      return "cursor-move"
+    default:
+      return "cursor-crosshair"
+  }
+}
 
 interface Annotation {
   tool: Exclude<AnnotTool, "none">
@@ -71,6 +114,13 @@ export default function SnipperOverlay() {
   const [hoverWindow, setHoverWindow] = useState<Rect | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
+  const [resizeState, setResizeState] = useState<{
+    handle: ResizeHandle
+    startX: number
+    startY: number
+    orig: Rect
+  } | null>(null)
+  const [hoverHandle, setHoverHandle] = useState<ResizeHandle | null>(null)
 
   // Annotations
   const [tool, setTool] = useState<AnnotTool>("none")
@@ -105,6 +155,10 @@ export default function SnipperOverlay() {
     setImgReady(0)
     setSelection(null)
     setHoverWindow(null)
+    setIsDragging(false)
+    setDragStart(null)
+    setResizeState(null)
+    setHoverHandle(null)
     setAnnotations([])
     setActiveAnnot(null)
     setTextInput(null)
@@ -117,6 +171,10 @@ export default function SnipperOverlay() {
     setSnapshot(payload)
     setSelection(null)
     setHoverWindow(null)
+    setIsDragging(false)
+    setDragStart(null)
+    setResizeState(null)
+    setHoverHandle(null)
     setAnnotations([])
     setActiveAnnot(null)
     setTextInput(null)
@@ -152,8 +210,18 @@ export default function SnipperOverlay() {
       })
       .catch(() => {})
 
+    let unlistenClosed: (() => void) | undefined
+    listen("snipper-closed", () => {
+      resetOverlayState()
+    })
+      .then((fn) => {
+        unlistenClosed = fn
+      })
+      .catch(() => {})
+
     return () => {
       if (unlisten) unlisten()
+      if (unlistenClosed) unlistenClosed()
     }
   }, [])
 
@@ -203,6 +271,29 @@ export default function SnipperOverlay() {
       ctx.strokeStyle = "#14ad72"
       ctx.lineWidth = 2
       ctx.strokeRect(activeRect.x, activeRect.y, activeRect.w, activeRect.h)
+
+      // 8 resize handles when a region is selected and no annotation tool is active
+      if (selection && tool === "none" && !isDragging) {
+        const hs = 8
+        const half = hs / 2
+        const pts: [number, number][] = [
+          [activeRect.x, activeRect.y],
+          [activeRect.x + activeRect.w / 2, activeRect.y],
+          [activeRect.x + activeRect.w, activeRect.y],
+          [activeRect.x + activeRect.w, activeRect.y + activeRect.h / 2],
+          [activeRect.x + activeRect.w, activeRect.y + activeRect.h],
+          [activeRect.x + activeRect.w / 2, activeRect.y + activeRect.h],
+          [activeRect.x, activeRect.y + activeRect.h],
+          [activeRect.x, activeRect.y + activeRect.h / 2],
+        ]
+        for (const [hx, hy] of pts) {
+          ctx.fillStyle = "#14ad72"
+          ctx.fillRect(hx - half, hy - half, hs, hs)
+          ctx.strokeStyle = "#ffffff"
+          ctx.lineWidth = 1.25
+          ctx.strokeRect(hx - half, hy - half, hs, hs)
+        }
+      }
 
       // Dimension badge
       const label = `${Math.round(activeRect.w)} × ${Math.round(activeRect.h)}`
@@ -399,6 +490,11 @@ export default function SnipperOverlay() {
   }, [selection, annotations, textInput, busy])
 
   const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 2) {
+      resetOverlayState()
+      invoke("close_snipper").catch(() => {})
+      return
+    }
     if (e.button !== 0) return
     const x = e.clientX
     const y = e.clientY
@@ -419,6 +515,15 @@ export default function SnipperOverlay() {
         points: tool === "highlight" ? [{ x, y }] : undefined,
       })
       return
+    }
+
+    // Resize or move existing selection
+    if (selection && tool === "none") {
+      const hit = hitTestSelection(x, y, selection)
+      if (hit) {
+        setResizeState({ handle: hit, startX: x, startY: y, orig: { ...selection } })
+        return
+      }
     }
 
     if (mode === "window" && hoverWindow) {
@@ -455,6 +560,42 @@ export default function SnipperOverlay() {
       return
     }
 
+    if (resizeState) {
+      const dx = x - resizeState.startX
+      const dy = y - resizeState.startY
+      const o = resizeState.orig
+      const maxW = window.innerWidth
+      const maxH = window.innerHeight
+      let nx = o.x
+      let ny = o.y
+      let nw = o.w
+      let nh = o.h
+
+      if (resizeState.handle === "move") {
+        nx = Math.max(0, Math.min(maxW - o.w, o.x + dx))
+        ny = Math.max(0, Math.min(maxH - o.h, o.y + dy))
+      } else {
+        if (resizeState.handle.includes("w")) {
+          const right = o.x + o.w
+          nx = Math.max(0, Math.min(right - 10, o.x + dx))
+          nw = right - nx
+        }
+        if (resizeState.handle.includes("e")) {
+          nw = Math.max(10, Math.min(maxW - o.x, o.w + dx))
+        }
+        if (resizeState.handle.includes("n")) {
+          const bottom = o.y + o.h
+          ny = Math.max(0, Math.min(bottom - 10, o.y + dy))
+          nh = bottom - ny
+        }
+        if (resizeState.handle.includes("s")) {
+          nh = Math.max(10, Math.min(maxH - o.y, o.h + dy))
+        }
+      }
+      setSelection({ x: nx, y: ny, w: nw, h: nh })
+      return
+    }
+
     if (isDragging && dragStart) {
       setSelection({
         x: Math.min(dragStart.x, x),
@@ -462,6 +603,11 @@ export default function SnipperOverlay() {
         w: Math.abs(x - dragStart.x),
         h: Math.abs(y - dragStart.y),
       })
+      return
+    }
+
+    if (selection && tool === "none") {
+      setHoverHandle(hitTestSelection(x, y, selection))
       return
     }
 
@@ -488,15 +634,26 @@ export default function SnipperOverlay() {
     }
   }
 
-  const handleMouseUp = () => {
+  const handleMouseUp = (e: React.MouseEvent) => {
     if (activeAnnot) {
       setAnnotations((prev) => [...prev, activeAnnot])
       setActiveAnnot(null)
       return
     }
-    if (isDragging) {
+    if (resizeState) {
+      setResizeState(null)
+      return
+    }
+    if (isDragging && dragStart) {
+      const movedX = Math.abs(e.clientX - dragStart.x)
+      const movedY = Math.abs(e.clientY - dragStart.y)
       setIsDragging(false)
       setDragStart(null)
+      // Single click without dragging exits snipping mode
+      if (movedX < 4 && movedY < 4) {
+        resetOverlayState()
+        invoke("close_snipper").catch(() => {})
+      }
     }
   }
 
@@ -529,7 +686,16 @@ export default function SnipperOverlay() {
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
-        className={`w-full h-full ${tool !== "none" && selection ? "cursor-crosshair" : "cursor-crosshair"}`}
+        onContextMenu={(e) => {
+          e.preventDefault()
+          resetOverlayState()
+          invoke("close_snipper").catch(() => {})
+        }}
+        className={`w-full h-full ${
+          tool === "none" && selection
+            ? cursorForHandle(resizeState ? resizeState.handle : hoverHandle)
+            : "cursor-crosshair"
+        }`}
       />
 
       {/* Floating Top Capture Bar */}

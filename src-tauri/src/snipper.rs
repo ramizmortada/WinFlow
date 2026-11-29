@@ -296,9 +296,21 @@ pub fn delayed_snip_capture(app: AppHandle, delay_seconds: u64) -> Result<(), St
 #[tauri::command]
 pub fn close_snipper(app: AppHandle) {
     if let Some(window) = app.get_webview_window("snipper") {
+        let _ = window.emit("snipper-closed", ());
         let _ = window.hide();
     }
     *LAST_SNIP_SNAPSHOT.lock() = None;
+}
+
+#[tauri::command]
+pub fn toggle_snipper(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("snipper") {
+        if window.is_visible().unwrap_or(false) {
+            close_snipper(app);
+            return Ok(());
+        }
+    }
+    start_snipper(app)
 }
 
 #[tauri::command]

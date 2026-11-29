@@ -860,7 +860,7 @@ pub fn run() {
                         if mods.snipper {
                             if let Ok(snipper_parsed) = snipper_sc.parse::<Shortcut>() {
                                 if snipper_parsed == *shortcut {
-                                    let _ = snipper::start_snipper(app.clone());
+                                    let _ = snipper::toggle_snipper(app.clone());
                                     return;
                                 }
                             }
