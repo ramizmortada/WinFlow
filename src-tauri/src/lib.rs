@@ -329,13 +329,20 @@ fn get_history(state: State<'_, AppState>) -> Vec<ClipboardItem> {
 }
 
 #[tauri::command]
-fn copy_to_system(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.manager.copy_and_bump_to_top(&id, &app)
+async fn copy_to_system(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let manager = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || manager.copy_and_bump_to_top(&id, &app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn paste_item(window: tauri::Window, app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.manager.copy_and_bump_to_top(&id, &app)?;
+async fn paste_item(window: tauri::Window, app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let manager = Arc::clone(&state.manager);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || manager.copy_and_bump_to_top(&id, &app_clone))
+        .await
+        .map_err(|e| e.to_string())??;
     let _ = window.hide();
 
     #[cfg(windows)]
@@ -366,13 +373,8 @@ fn clear_unpinned(app: AppHandle, state: State<'_, AppState>) -> Vec<ClipboardIt
 }
 
 #[tauri::command]
-fn save_image_to_disk(app: AppHandle, data_url: String, default_name: Option<String>) -> Result<String, String> {
+async fn save_image_to_disk(app: AppHandle, data_url: String, default_name: Option<String>) -> Result<String, String> {
     use base64::Engine;
-    let base64_str = data_url.trim_start_matches("data:image/png;base64,");
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
-        .map_err(|e| e.to_string())?;
-
     let download_dir = app
         .path()
         .download_dir()
@@ -384,10 +386,22 @@ fn save_image_to_disk(app: AppHandle, data_url: String, default_name: Option<Str
         format!("WinFlow_Image_{}.png", chrono::Local::now().format("%Y%m%d_%H%M%S"))
     });
 
-    let target_path = download_dir.join(&filename);
-    std::fs::write(&target_path, png_bytes).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let base64_str = data_url
+            .split_once(";base64,")
+            .map(|(_, rest)| rest)
+            .unwrap_or(data_url.as_str());
+        let raw_bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_str)
+            .map_err(|e| e.to_string())?;
 
-    Ok(target_path.to_string_lossy().to_string())
+        let target_path = download_dir.join(&filename);
+        std::fs::write(&target_path, raw_bytes).map_err(|e| e.to_string())?;
+
+        Ok(target_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -406,6 +420,11 @@ fn toggle_window(app: AppHandle) {
     if let Some(bs) = app.get_webview_window("blackscreen") {
         if bs.is_visible().unwrap_or(false) {
             let _ = black_screen::stop_black_screen(app.clone());
+        }
+    }
+    if let Some(snip) = app.get_webview_window("snipper") {
+        if snip.is_visible().unwrap_or(false) {
+            snipper::close_snipper(app.clone());
         }
     }
 
@@ -860,7 +879,10 @@ pub fn run() {
                         if mods.snipper {
                             if let Ok(snipper_parsed) = snipper_sc.parse::<Shortcut>() {
                                 if snipper_parsed == *shortcut {
-                                    let _ = snipper::toggle_snipper(app.clone());
+                                    let app_clone = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let _ = snipper::toggle_snipper(app_clone).await;
+                                    });
                                     return;
                                 }
                             }
@@ -1002,7 +1024,10 @@ pub fn run() {
                         toggle_window(app.clone());
                     }
                     "snipper" => {
-                        let _ = snipper::start_snipper(app.clone());
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = snipper::start_snipper(app_clone).await;
+                        });
                     }
                     "color_picker" => {
                         let _ = color_picker::toggle_color_picker(app.clone());

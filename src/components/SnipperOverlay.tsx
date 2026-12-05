@@ -133,6 +133,7 @@ export default function SnipperOverlay() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
+  const fetchSeqRef = useRef(0)
   const [imgReady, setImgReady] = useState(0)
   const [viewportTick, setViewportTick] = useState(0)
 
@@ -191,10 +192,13 @@ export default function SnipperOverlay() {
 
   useEffect(() => {
     const fetchSnapshot = () => {
+      const seq = ++fetchSeqRef.current
       resetOverlayState()
       invoke<SnipSnapshotPayload | null>("get_snip_snapshot")
         .then((p) => {
-          if (p) loadSnapshot(p)
+          if (seq === fetchSeqRef.current && p) {
+            loadSnapshot(p)
+          }
         })
         .catch(() => {})
     }
@@ -212,6 +216,7 @@ export default function SnipperOverlay() {
 
     let unlistenClosed: (() => void) | undefined
     listen("snipper-closed", () => {
+      fetchSeqRef.current += 1
       resetOverlayState()
     })
       .then((fn) => {
@@ -239,8 +244,12 @@ export default function SnipperOverlay() {
     const dpr = window.devicePixelRatio || 1
     const cssW = window.innerWidth
     const cssH = window.innerHeight
-    canvas.width = cssW * dpr
-    canvas.height = cssH * dpr
+    const targetW = Math.round(cssW * dpr)
+    const targetH = Math.round(cssH * dpr)
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW
+      canvas.height = targetH
+    }
 
     const ctx = canvas.getContext("2d")
     if (!ctx) return
@@ -306,7 +315,7 @@ export default function SnipperOverlay() {
       ctx.fillStyle = "#14ad72"
       ctx.fillText(label, bx + 6, by + 14)
     }
-  }, [snapshot, imgReady, viewportTick, selection, hoverWindow, mode, annotations, activeAnnot])
+  }, [snapshot, imgReady, viewportTick, selection, hoverWindow, mode, annotations, activeAnnot, tool, isDragging])
 
   const drawAnnotations = (
     ctx: CanvasRenderingContext2D,
@@ -472,7 +481,12 @@ export default function SnipperOverlay() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (textInput) return
+      if (textInput) {
+        if (e.key === "Escape") {
+          setTextInput(null)
+        }
+        return
+      }
       if (e.key === "Escape") {
         resetOverlayState()
         invoke("close_snipper").catch(() => {})
@@ -489,13 +503,29 @@ export default function SnipperOverlay() {
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [selection, annotations, textInput, busy])
 
+  // Clear stuck drag/resize/annotation state if mouse is released outside canvas or focus leaves window
+  useEffect(() => {
+    const clearActivePointer = () => {
+      setIsDragging(false)
+      setDragStart(null)
+      setResizeState(null)
+      setActiveAnnot(null)
+    }
+    window.addEventListener("blur", clearActivePointer)
+    window.addEventListener("mouseup", clearActivePointer)
+    return () => {
+      window.removeEventListener("blur", clearActivePointer)
+      window.removeEventListener("mouseup", clearActivePointer)
+    }
+  }, [])
+
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 2) {
       resetOverlayState()
       invoke("close_snipper").catch(() => {})
       return
     }
-    if (e.button !== 0) return
+    if (e.button !== 0 || !snapshot) return
     const x = e.clientX
     const y = e.clientY
 

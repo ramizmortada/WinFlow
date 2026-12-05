@@ -563,10 +563,13 @@ export default function App() {
   const handlePaste = async (item: ClipboardItem) => {
     try {
       await invoke("paste_item", { id: item.id })
-    } catch {
-      // Fallback for browser preview
+    } catch (err) {
+      console.error("paste_item failed:", err)
+      // Fallback for browser preview or transient error
       if (item.text_content) {
-        await navigator.clipboard.writeText(item.text_content)
+        try {
+          await navigator.clipboard.writeText(item.text_content)
+        } catch {}
       }
       handleClose()
     }
@@ -577,9 +580,12 @@ export default function App() {
     if (e) e.stopPropagation()
     try {
       await invoke("copy_to_system", { id: item.id })
-    } catch {
+    } catch (err) {
+      console.error("copy_to_system failed:", err)
       if (item.text_content) {
-        await navigator.clipboard.writeText(item.text_content)
+        try {
+          await navigator.clipboard.writeText(item.text_content)
+        } catch {}
       }
     }
     setCopiedId(item.id)

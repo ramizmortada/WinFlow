@@ -6,8 +6,9 @@ use std::time::Duration;
 use arboard::{Clipboard, ImageData};
 use base64::Engine;
 use chrono::Local;
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, DynamicImage, ImageEncoder};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,12 +56,90 @@ fn load_persisted_items(app_handle: &AppHandle) -> Vec<ClipboardItem> {
     Vec::new()
 }
 
+fn get_images_dir(app_handle: &AppHandle) -> Option<PathBuf> {
+    if let Ok(app_dir) = app_handle.path().app_data_dir() {
+        let dir = app_dir.join("images");
+        let _ = fs::create_dir_all(&dir);
+        return Some(dir);
+    }
+    None
+}
+
+fn save_image_file(app_handle: &AppHandle, id: &str, png_bytes: &[u8]) {
+    if let Some(dir) = get_images_dir(app_handle) {
+        let _ = fs::write(dir.join(format!("{}.png", id)), png_bytes);
+    }
+}
+
+fn delete_image_file(app_handle: &AppHandle, id: &str) {
+    if let Some(dir) = get_images_dir(app_handle) {
+        let _ = fs::remove_file(dir.join(format!("{}.png", id)));
+    }
+}
+
+fn load_image_file(app_handle: &AppHandle, id: &str) -> Option<Vec<u8>> {
+    if let Some(dir) = get_images_dir(app_handle) {
+        let path = dir.join(format!("{}.png", id));
+        if path.exists() {
+            return fs::read(path).ok();
+        }
+    }
+    None
+}
+
+fn decode_data_url_bytes(data_url: &str) -> Result<Vec<u8>, String> {
+    let b64 = data_url
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(data_url);
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| e.to_string())
+}
+
+fn make_thumbnail_data_url(img: &DynamicImage) -> Option<String> {
+    let thumb = if img.width() > 480 {
+        img.resize(480, 480, image::imageops::FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let rgb = thumb.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    let mut jpg_bytes = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpg_bytes, 80);
+    if encoder
+        .encode(&rgb, w, h, ColorType::Rgb8.into())
+        .is_ok()
+    {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg_bytes);
+        return Some(format!("data:image/jpeg;base64,{}", b64));
+    }
+    None
+}
+
 fn save_persisted_items(app_handle: &AppHandle, items: &[ClipboardItem]) {
     if let Some(path) = get_storage_path(app_handle) {
         if let Ok(json) = serde_json::to_string(items) {
             let _ = fs::write(path, json);
         }
     }
+}
+
+fn save_persisted_items_async(app_handle: &AppHandle, items: Vec<ClipboardItem>) {
+    let app = app_handle.clone();
+    std::thread::spawn(move || {
+        save_persisted_items(&app, &items);
+    });
+}
+
+#[cfg(windows)]
+fn get_clipboard_seq() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+fn get_clipboard_seq() -> u32 {
+    0
 }
 
 impl ClipboardManager {
@@ -72,10 +151,36 @@ impl ClipboardManager {
     }
 
     pub fn init_from_disk(&self, app_handle: &AppHandle) {
-        let loaded = load_persisted_items(app_handle);
-        if !loaded.is_empty() {
-            *self.items.lock() = loaded;
-        }
+        let items_arc = Arc::clone(&self.items);
+        let app = app_handle.clone();
+        std::thread::spawn(move || {
+            let mut loaded = load_persisted_items(&app);
+            if !loaded.is_empty() {
+                let mut migrated = false;
+                for item in loaded.iter_mut() {
+                    if item.content_type == "image" {
+                        if let Some(data_url) = &item.image_data_url {
+                            if data_url.len() > 120_000 {
+                                if let Ok(raw_bytes) = decode_data_url_bytes(data_url) {
+                                    save_image_file(&app, &item.id, &raw_bytes);
+                                    if let Ok(img) = image::load_from_memory(&raw_bytes) {
+                                        if let Some(thumb) = make_thumbnail_data_url(&img) {
+                                            item.image_data_url = Some(thumb);
+                                            migrated = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if migrated {
+                    save_persisted_items(&app, &loaded);
+                }
+                *items_arc.lock() = loaded.clone();
+                let _ = app.emit("clipboard-updated", loaded);
+            }
+        });
     }
 
     pub fn get_items(&self) -> Vec<ClipboardItem> {
@@ -88,7 +193,8 @@ impl ClipboardManager {
             item.is_pinned = !item.is_pinned;
         }
         let list = items.clone();
-        save_persisted_items(app_handle, &list);
+        drop(items);
+        save_persisted_items_async(app_handle, list.clone());
         let _ = app_handle.emit("clipboard-updated", list.clone());
         list
     }
@@ -97,16 +203,27 @@ impl ClipboardManager {
         let mut items = self.items.lock();
         items.retain(|i| i.id != id);
         let list = items.clone();
-        save_persisted_items(app_handle, &list);
+        drop(items);
+        delete_image_file(app_handle, id);
+        save_persisted_items_async(app_handle, list.clone());
         let _ = app_handle.emit("clipboard-updated", list.clone());
         list
     }
 
     pub fn clear_unpinned(&self, app_handle: &AppHandle) -> Vec<ClipboardItem> {
         let mut items = self.items.lock();
+        let removed_ids: Vec<String> = items
+            .iter()
+            .filter(|i| !i.is_pinned && i.content_type == "image")
+            .map(|i| i.id.clone())
+            .collect();
         items.retain(|i| i.is_pinned);
         let list = items.clone();
-        save_persisted_items(app_handle, &list);
+        drop(items);
+        for id in removed_ids {
+            delete_image_file(app_handle, &id);
+        }
+        save_persisted_items_async(app_handle, list.clone());
         let _ = app_handle.emit("clipboard-updated", list.clone());
         list
     }
@@ -118,8 +235,10 @@ impl ClipboardManager {
                 let mut item = items.remove(pos);
                 item.copied_at = Local::now().format("%l:%M %p").to_string().trim().to_string();
                 items.insert(0, item.clone());
-                save_persisted_items(app_handle, &items);
-                let _ = app_handle.emit("clipboard-updated", items.clone());
+                let list = items.clone();
+                drop(items);
+                save_persisted_items_async(app_handle, list.clone());
+                let _ = app_handle.emit("clipboard-updated", list);
                 Some(item)
             } else {
                 None
@@ -127,32 +246,50 @@ impl ClipboardManager {
         };
 
         if let Some(item) = item_to_write {
-            let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
+            let mut last_err = String::new();
+            for attempt in 0..8 {
+                let res = (|| -> Result<(), String> {
+                    let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
 
-            if item.content_type == "image" {
-                if let Some(data_url) = &item.image_data_url {
-                    let base64_str = data_url.trim_start_matches("data:image/png;base64,");
-                    let png_bytes = base64::engine::general_purpose::STANDARD
-                        .decode(base64_str)
-                        .map_err(|e| e.to_string())?;
+                    if item.content_type == "image" {
+                        let img_bytes = load_image_file(app_handle, &item.id)
+                            .or_else(|| {
+                                item.image_data_url
+                                    .as_deref()
+                                    .and_then(|u| decode_data_url_bytes(u).ok())
+                            });
+                        if let Some(png_bytes) = img_bytes {
+                            let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
+                            let rgba = img.to_rgba8();
+                            let (width, height) = (rgba.width() as usize, rgba.height() as usize);
 
-                    let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
-                    let rgba = img.to_rgba8();
-                    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+                            let img_data = ImageData {
+                                width,
+                                height,
+                                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                            };
 
-                    let img_data = ImageData {
-                        width,
-                        height,
-                        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-                    };
+                            *self.last_hash.lock() = Some(item.hash.clone());
+                            clipboard.set_image(img_data).map_err(|e| e.to_string())?;
+                        }
+                    } else if let Some(text) = &item.text_content {
+                        *self.last_hash.lock() = Some(item.hash.clone());
+                        clipboard.set_text(text.clone()).map_err(|e| e.to_string())?;
+                    }
+                    Ok(())
+                })();
 
-                    *self.last_hash.lock() = Some(item.hash.clone());
-                    clipboard.set_image(img_data).map_err(|e| e.to_string())?;
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = e;
+                        if attempt < 7 {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
                 }
-            } else if let Some(text) = &item.text_content {
-                *self.last_hash.lock() = Some(item.hash.clone());
-                clipboard.set_text(text.clone()).map_err(|e| e.to_string())?;
             }
+            return Err(last_err);
         }
         Ok(())
     }
@@ -222,8 +359,18 @@ impl ClipboardManager {
                 }
             };
 
+            let mut last_seq: u32 = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(300));
+
+                #[cfg(windows)]
+                {
+                    let seq = get_clipboard_seq();
+                    if seq != 0 && seq == last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+                }
 
                 // 1. Try reading Image first (for screenshots & copied graphics)
                 if let Ok(img_data) = clipboard.get_image() {
@@ -247,9 +394,13 @@ impl ClipboardManager {
                             .write_image(&img_data.bytes, width, height, ColorType::Rgba8.into())
                             .is_ok()
                         {
-                            let base64_str =
-                                base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-                            let data_url = format!("data:image/png;base64,{}", base64_str);
+                            let thumb_url = image::load_from_memory(&png_bytes)
+                                .ok()
+                                .and_then(|dyn_img| make_thumbnail_data_url(&dyn_img))
+                                .unwrap_or_else(|| {
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                                    format!("data:image/png;base64,{}", b64)
+                                });
                             let now = Local::now().format("%l:%M %p").to_string().trim().to_string();
 
                             let mut items = items_arc.lock();
@@ -260,11 +411,13 @@ impl ClipboardManager {
                                 existing.copied_at = now;
                                 items.insert(0, existing);
                             } else {
+                                let new_id = format!("img_{}_{}", chrono::Utc::now().timestamp_millis(), &hash[..8]);
+                                save_image_file(&app_handle_for_save, &new_id, &png_bytes);
                                 let new_item = ClipboardItem {
-                                    id: format!("img_{}_{}", chrono::Utc::now().timestamp_millis(), &hash[..8]),
+                                    id: new_id,
                                     content_type: "image".to_string(),
                                     text_content: None,
-                                    image_data_url: Some(data_url),
+                                    image_data_url: Some(thumb_url),
                                     image_width: Some(width),
                                     image_height: Some(height),
                                     image_size_bytes: Some(png_bytes.len()),
@@ -280,13 +433,18 @@ impl ClipboardManager {
                                     if let Some(last_unpinned) =
                                         items.iter().rposition(|i| !i.is_pinned)
                                     {
-                                        items.remove(last_unpinned);
+                                        let removed = items.remove(last_unpinned);
+                                        if removed.content_type == "image" {
+                                            delete_image_file(&app_handle_for_save, &removed.id);
+                                        }
                                     }
                                 }
                             }
 
-                            save_persisted_items(&app_handle_for_save, &items);
-                            let _ = app_handle.emit("clipboard-updated", items.clone());
+                            let list = items.clone();
+                            drop(items);
+                            save_persisted_items(&app_handle_for_save, &list);
+                            let _ = app_handle.emit("clipboard-updated", list);
                         }
                     }
                     continue;

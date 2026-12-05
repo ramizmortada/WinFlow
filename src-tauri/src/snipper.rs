@@ -1,6 +1,7 @@
 use base64::Engine;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -24,6 +25,14 @@ pub struct SnipSnapshotPayload {
 
 static LAST_SNIP_SNAPSHOT: Mutex<Option<SnipSnapshotPayload>> = Mutex::new(None);
 static PINNED_SNIP_DATA: Mutex<Option<String>> = Mutex::new(None);
+static IS_CAPTURING: AtomicBool = AtomicBool::new(false);
+
+struct CaptureGuard;
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        IS_CAPTURING.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(windows)]
 fn enumerate_visible_windows(offset_x: i32, offset_y: i32) -> Vec<WindowBounds> {
@@ -226,15 +235,29 @@ fn capture_virtual_screen() -> Result<SnipSnapshotPayload, String> {
 }
 
 #[tauri::command]
-pub fn start_snipper(app: AppHandle) -> Result<(), String> {
+pub async fn start_snipper(app: AppHandle) -> Result<(), String> {
+    if IS_CAPTURING.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _guard = CaptureGuard;
+
+    let mut hid_main = false;
     if let Some(main_win) = app.get_webview_window("main") {
         if main_win.is_visible().unwrap_or(false) {
             let _ = main_win.hide();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            hid_main = true;
         }
     }
 
-    let payload = capture_virtual_screen()?;
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        if hid_main {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        capture_virtual_screen()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
     *LAST_SNIP_SNAPSHOT.lock() = Some(payload.clone());
 
     if let Some(window) = app.get_webview_window("snipper") {
@@ -261,19 +284,28 @@ pub fn get_snip_snapshot() -> Option<SnipSnapshotPayload> {
 }
 
 #[tauri::command]
-pub fn delayed_snip_capture(app: AppHandle, delay_seconds: u64) -> Result<(), String> {
+pub async fn delayed_snip_capture(app: AppHandle, delay_seconds: u64) -> Result<(), String> {
+    if IS_CAPTURING.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _guard = CaptureGuard;
+
     if let Some(window) = app.get_webview_window("snipper") {
         let _ = window.hide();
     }
 
     let delay = delay_seconds.min(30);
-    if delay > 0 {
-        std::thread::sleep(std::time::Duration::from_secs(delay));
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(80));
-    }
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        capture_virtual_screen()
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-    let payload = capture_virtual_screen()?;
     *LAST_SNIP_SNAPSHOT.lock() = Some(payload.clone());
 
     if let Some(window) = app.get_webview_window("snipper") {
@@ -303,60 +335,59 @@ pub fn close_snipper(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn toggle_snipper(app: AppHandle) -> Result<(), String> {
+pub async fn toggle_snipper(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("snipper") {
         if window.is_visible().unwrap_or(false) {
             close_snipper(app);
             return Ok(());
         }
     }
-    start_snipper(app)
+    start_snipper(app).await
 }
 
 #[tauri::command]
-pub fn copy_snip_image(app: AppHandle, data_url: String) -> Result<(), String> {
-    let base64_str = data_url.trim_start_matches("data:image/png;base64,");
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
-        .map_err(|e| e.to_string())?;
+pub async fn copy_snip_image(app: AppHandle, data_url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base64_str = data_url.trim_start_matches("data:image/png;base64,");
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_str)
+            .map_err(|e| e.to_string())?;
 
-    let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let raw_bytes = rgba.into_raw();
+        let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let raw_bytes = rgba.into_raw();
 
-    let mut last_err = String::new();
-    for attempt in 0..4 {
-        match arboard::Clipboard::new().and_then(|mut cb| {
-            cb.set_image(arboard::ImageData {
-                width: w as usize,
-                height: h as usize,
-                bytes: std::borrow::Cow::Borrowed(&raw_bytes),
-            })
-        }) {
-            Ok(()) => {
-                close_snipper(app);
-                return Ok(());
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                if attempt < 3 {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut last_err = String::new();
+        for attempt in 0..8 {
+            match arboard::Clipboard::new().and_then(|mut cb| {
+                cb.set_image(arboard::ImageData {
+                    width: w as usize,
+                    height: h as usize,
+                    bytes: std::borrow::Cow::Borrowed(&raw_bytes),
+                })
+            }) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt < 7 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
             }
         }
-    }
 
-    Err(last_err)
+        Err(last_err)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    close_snipper(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn save_snip_image(app: AppHandle, data_url: String) -> Result<String, String> {
-    let base64_str = data_url.trim_start_matches("data:image/png;base64,");
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
-        .map_err(|e| e.to_string())?;
-
+pub async fn save_snip_image(app: AppHandle, data_url: String) -> Result<String, String> {
     let target_dir = app
         .path()
         .picture_dir()
@@ -364,15 +395,25 @@ pub fn save_snip_image(app: AppHandle, data_url: String) -> Result<String, Strin
         .or_else(|_| app.path().desktop_dir())
         .map_err(|e| e.to_string())?;
 
-    let filename = format!(
-        "WinFlow_Snip_{}.png",
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
-    );
-    let target_path = target_dir.join(filename);
-    std::fs::write(&target_path, png_bytes).map_err(|e| e.to_string())?;
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let base64_str = data_url.trim_start_matches("data:image/png;base64,");
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_str)
+            .map_err(|e| e.to_string())?;
+
+        let filename = format!(
+            "WinFlow_Snip_{}.png",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let target_path = target_dir.join(filename);
+        std::fs::write(&target_path, png_bytes).map_err(|e| e.to_string())?;
+        Ok::<String, String>(target_path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     close_snipper(app);
-    Ok(target_path.to_string_lossy().to_string())
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -418,65 +459,71 @@ pub fn close_pinned_snip(app: AppHandle) {
 
 #[cfg(windows)]
 #[tauri::command]
-pub fn ocr_snip_image(app: AppHandle, data_url: String) -> Result<String, String> {
+pub async fn ocr_snip_image(app: AppHandle, data_url: String) -> Result<String, String> {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
 
-    let base64_str = data_url.trim_start_matches("data:image/png;base64,");
-    let png_bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
+    let final_text = tauri::async_runtime::spawn_blocking(move || {
+        let base64_str = data_url.trim_start_matches("data:image/png;base64,");
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_str)
+            .map_err(|e| e.to_string())?;
+
+        let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+
+        let writer = DataWriter::new().map_err(|e| e.to_string())?;
+        writer
+            .WriteBytes(rgba.as_raw())
+            .map_err(|e| e.to_string())?;
+        let buffer = writer.DetachBuffer().map_err(|e| e.to_string())?;
+
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Rgba8,
+            w as i32,
+            h as i32,
+            BitmapAlphaMode::Premultiplied,
+        )
         .map_err(|e| e.to_string())?;
 
-    let img = image::load_from_memory(&png_bytes).map_err(|e| e.to_string())?;
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .map_err(|e| format!("Windows OCR is not available: {}", e))?;
 
-    let writer = DataWriter::new().map_err(|e| e.to_string())?;
-    writer
-        .WriteBytes(rgba.as_raw())
-        .map_err(|e| e.to_string())?;
-    let buffer = writer.DetachBuffer().map_err(|e| e.to_string())?;
+        let result = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| e.to_string())?
+            .get()
+            .map_err(|e| e.to_string())?;
 
-    let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Rgba8,
-        w as i32,
-        h as i32,
-        BitmapAlphaMode::Premultiplied,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .map_err(|e| format!("Windows OCR is not available: {}", e))?;
-
-    let result = engine
-        .RecognizeAsync(&bitmap)
-        .map_err(|e| e.to_string())?
-        .get()
-        .map_err(|e| e.to_string())?;
-
-    let lines = result.Lines().map_err(|e| e.to_string())?;
-    let mut extracted = Vec::new();
-    for line in lines {
-        if let Ok(text) = line.Text() {
-            extracted.push(text.to_string());
+        let lines = result.Lines().map_err(|e| e.to_string())?;
+        let mut extracted = Vec::new();
+        for line in lines {
+            if let Ok(text) = line.Text() {
+                extracted.push(text.to_string());
+            }
         }
-    }
 
-    let final_text = extracted.join("\r\n");
-    if !final_text.trim().is_empty() {
-        for attempt in 0..3 {
-            if let Ok(mut cb) = arboard::Clipboard::new() {
-                if cb.set_text(&final_text).is_ok() {
-                    break;
+        let final_text = extracted.join("\r\n");
+        if !final_text.trim().is_empty() {
+            for attempt in 0..8 {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.set_text(&final_text).is_ok() {
+                        break;
+                    }
+                }
+                if attempt < 7 {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
             }
-            if attempt < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
         }
-    }
+
+        Ok::<String, String>(final_text)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     close_snipper(app);
     Ok(final_text)
