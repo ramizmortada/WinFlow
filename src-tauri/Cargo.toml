@@ -1,6 +1,6 @@
 [package]
 name = "winflow"
-version = "0.2.8"
+version = "0.2.9"
 description = "WinFlow - Fast, lightweight Windows Clipboard Manager & Desktop Utilities"
 authors = ["you"]
 edition = "2021"

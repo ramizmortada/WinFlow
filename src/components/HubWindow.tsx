@@ -95,10 +95,10 @@ const MODULES: ModuleMeta[] = [
   },
   {
     id: "movie_posters",
-    name: "Movie Folder Posters",
-    tagline: "Set folder icons to film posters",
+    name: "Folder Covers",
+    tagline: "Custom folder thumbnails & movie posters",
     description:
-      "Fetches movie posters via IMDb public search (no API key required) and sets them as Windows folder icons.",
+      "Customize any Windows folder thumbnail using an image URL, local file, or built-in IMDb movie poster search (no API key required).",
     Icon: Film,
     launchable: false,
   },

@@ -896,6 +896,11 @@ pub fn run() {
                 .build(),
         )
         .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                return;
+            }
             // Auto-close / hide main window when clicking outside (window loses focus)
             if window.label() == "main" {
                 if let WindowEvent::Focused(focused) = event {

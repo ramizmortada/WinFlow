@@ -22,6 +22,8 @@ interface MoviePosterPanelProps {
 
 export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelProps) {
   const [folderPath, setFolderPath] = useState<string>("")
+  const [selectionMode, setSelectionMode] = useState<"single" | "multi">("single")
+  const [coverTab, setCoverTab] = useState<"custom" | "poster">("custom")
   const [query, setQuery] = useState<string>("")
   const [yearHint, setYearHint] = useState<string>("")
   const [candidates, setCandidates] = useState<PosterCandidate[]>([])
@@ -37,8 +39,10 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
     const clean = path.trim().replace(/^"|"$/g, "")
     if (!clean) return
     setFolderPath(clean)
+    setSelectionMode("single")
     setStatusMsg(null)
     setSubfolders([])
+    setCandidates([])
     try {
       const [parsedTitle, parsedYear] = await invoke<[string, string | null]>(
         "parse_movie_folder_query",
@@ -46,19 +50,8 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
       )
       setQuery(parsedTitle)
       setYearHint(parsedYear || "")
-      setLoading(true)
-      const results = await invoke<PosterCandidate[]>("search_movie_posters", {
-        query: parsedTitle,
-        yearHint: parsedYear,
-      })
-      setCandidates(results)
-      if (results.length === 0) {
-        setStatusMsg({ type: "err", text: `No posters found for "${parsedTitle}". Try editing the title.` })
-      }
     } catch (err) {
       setStatusMsg({ type: "err", text: String(err) })
-    } finally {
-      setLoading(false)
     }
   }
 
@@ -72,6 +65,7 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
           } else {
             setCandidates([])
             setFolderPath(`${items.length} folders selected`)
+            setSelectionMode("multi")
             setSubfolders(items)
             setStatusMsg({
               type: "ok",
@@ -131,7 +125,7 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
         folderPath: folderPath.trim().replace(/^"|"$/g, ""),
         posterUrl,
       })
-      setStatusMsg({ type: "ok", text: "Poster applied! Explorer icon updated." })
+      setStatusMsg({ type: "ok", text: "Folder cover applied! Explorer thumbnail updated." })
     } catch (err) {
       setStatusMsg({ type: "err", text: String(err) })
     } finally {
@@ -166,7 +160,9 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
         parentPath: clean,
       })
       setSubfolders(list)
-      if (list.length === 0) {
+      if (list.length > 0) {
+        setSelectionMode("multi")
+      } else {
         setStatusMsg({ type: "err", text: "No subfolders found inside that directory." })
       }
     } catch (err) {
@@ -176,18 +172,53 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
     }
   }
 
+  const handleApplyToAll = async (posterUrl: string) => {
+    if (subfolders.length === 0) return
+    setLoading(true)
+    setApplyingUrl(posterUrl)
+    setStatusMsg(null)
+    let applied = 0
+    for (let i = 0; i < subfolders.length; i++) {
+      const item = subfolders[i]
+      setBatchStatus(`Applying cover ${i + 1}/${subfolders.length}: ${item.name}`)
+      try {
+        await invoke("apply_movie_poster", {
+          folderPath: item.path,
+          posterUrl,
+        })
+        applied++
+        setSubfolders((prev) =>
+          prev.map((s) => (s.path === item.path ? { ...s, has_poster: true } : s))
+        )
+      } catch {
+        // Continue with remaining folders
+      }
+    }
+    setBatchStatus(null)
+    setApplyingUrl(null)
+    setLoading(false)
+    setStatusMsg({
+      type: "ok",
+      text: `Applied custom cover to ${applied} of ${subfolders.length} folders.`,
+    })
+  }
+
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     e.target.value = ""
     if (!file) return
-    if (!folderPath.trim() || subfolders.length > 1) {
-      setStatusMsg({ type: "err", text: "Select or enter a single target folder first." })
+    if (subfolders.length === 0 && !folderPath.trim()) {
+      setStatusMsg({ type: "err", text: "Select or enter a target folder first." })
       return
     }
     const reader = new FileReader()
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        handleApply(reader.result)
+        if (subfolders.length > 0) {
+          handleApplyToAll(reader.result)
+        } else {
+          handleApply(reader.result)
+        }
       }
     }
     reader.readAsDataURL(file)
@@ -253,124 +284,295 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
     }
     setBatchStatus(null)
     setLoading(false)
-    setStatusMsg({ type: "ok", text: `Reset ${resetCount} folder icons back to default.` })
+    setStatusMsg({ type: "ok", text: `Reset ${resetCount} folder covers back to default.` })
   }
+
+  const isMulti = selectionMode === "multi"
 
   return (
     <div className={`space-y-3 ${disabled ? "opacity-50 pointer-events-none" : ""}`}>
-      {/* Folder Path + Actions */}
-      <div className="p-3 rounded-xl bg-[#0b1811] border border-emerald-900/70 space-y-2">
-        <span className="text-[10px] font-semibold text-emerald-400/80 uppercase tracking-wider block">
-          Target Folder (or right-click a folder in Explorer)
-        </span>
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            value={folderPath}
-            onChange={(e) => setFolderPath(e.target.value)}
-            placeholder="e.g. D:\Movies\Inception (2010)"
-            className="flex-1 h-8 px-2.5 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={handleScanParent}
-            disabled={loading}
-            title="Scan subfolders inside this parent Movies folder"
-            className="h-8 px-2.5 text-[11px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
-          >
-            <FolderSearch className="h-3.5 w-3.5 mr-1" />
-            Scan Subfolders
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={handleReset}
-            disabled={loading || !folderPath.trim()}
-            title="Reset folder icon to default"
-            className="h-8 px-2 text-[11px] border-emerald-800 hover:bg-red-500/15 hover:text-red-300 text-emerald-300 shrink-0"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </Button>
-        </div>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleFilePicked}
+        className="hidden"
+      />
 
-        {/* Search Query + Year */}
-        <div className="flex items-center gap-1.5 pt-1">
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-            placeholder="Movie title (e.g. Inception)"
-            className="flex-1 h-8 px-2.5 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
-          />
-          <input
-            type="text"
-            value={yearHint}
-            onChange={(e) => setYearHint(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
-            placeholder="Year"
-            className="w-16 h-8 px-2 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
-          />
-          <Button
-            size="sm"
-            onClick={handleSearch}
-            disabled={loading || !query.trim()}
-            className="h-8 px-3 text-xs bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold shrink-0"
-          >
-            {loading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      {/* Scope Switcher: Single Folder vs Multiple Folders */}
+      <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b1811] border border-emerald-900/70">
+        <button
+          type="button"
+          onClick={() => setSelectionMode("single")}
+          className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+            !isMulti
+              ? "bg-emerald-900/70 text-emerald-100 border border-[#14ad72]/50 font-semibold"
+              : "text-emerald-400/75 hover:text-emerald-200 hover:bg-emerald-900/30"
+          }`}
+        >
+          Single Folder
+        </button>
+        <button
+          type="button"
+          onClick={() => setSelectionMode("multi")}
+          className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+            isMulti
+              ? "bg-emerald-900/70 text-emerald-100 border border-[#14ad72]/50 font-semibold"
+              : "text-emerald-400/75 hover:text-emerald-200 hover:bg-emerald-900/30"
+          }`}
+        >
+          <FolderSearch className="h-3.5 w-3.5" />
+          Multiple Folders{subfolders.length > 0 ? ` (${subfolders.length})` : ""}
+        </button>
+      </div>
+
+      {!isMulti ? (
+        <>
+          {/* Single Folder Target */}
+          <div className="p-3 rounded-xl bg-[#0b1811] border border-emerald-900/70 space-y-2.5">
+            <span className="text-[10px] font-semibold text-emerald-400/80 uppercase tracking-wider block">
+              Target Folder (or right-click a folder in Explorer)
+            </span>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={folderPath}
+                onChange={(e) => setFolderPath(e.target.value)}
+                placeholder="e.g. D:\Photos\Trip or D:\Movies\Inception (2010)"
+                className="flex-1 h-8 px-2.5 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={handleReset}
+                disabled={loading || !folderPath.trim()}
+                title="Reset folder cover to default"
+                className="h-8 px-2.5 text-[11px] border-emerald-800 hover:bg-red-500/15 hover:text-red-300 text-emerald-300 shrink-0"
+              >
+                <RotateCcw className="h-3.5 w-3.5 mr-1" />
+                Reset
+              </Button>
+            </div>
+
+            {/* Mode Switcher: Custom Image vs Movie Poster Search */}
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#06100a] border border-emerald-900/60">
+              <button
+                type="button"
+                onClick={() => setCoverTab("custom")}
+                className={`flex items-center justify-center gap-1.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  coverTab === "custom"
+                    ? "bg-[#14ad72] text-slate-950 font-semibold"
+                    : "text-emerald-300/80 hover:text-emerald-100 hover:bg-emerald-900/30"
+                }`}
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+                Custom Image
+              </button>
+              <button
+                type="button"
+                onClick={() => setCoverTab("poster")}
+                className={`flex items-center justify-center gap-1.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  coverTab === "poster"
+                    ? "bg-[#14ad72] text-slate-950 font-semibold"
+                    : "text-emerald-300/80 hover:text-emerald-100 hover:bg-emerald-900/30"
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" />
+                Find Movie Poster
+              </button>
+            </div>
+
+            {coverTab === "custom" ? (
+              <div className="space-y-2 pt-0.5">
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <Link2 className="h-3 w-3 text-emerald-500/70 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={customUrl}
+                      onChange={(e) => setCustomUrl(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && customUrl.trim() && handleApply(customUrl)}
+                      placeholder="Paste image URL or local file path..."
+                      className="w-full h-8 pl-7 pr-2 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+                    />
+                  </div>
+                  <Button
+                    size="sm"
+                    onClick={() => customUrl.trim() && handleApply(customUrl)}
+                    disabled={loading || applyingUrl !== null || !customUrl.trim()}
+                    className="h-8 px-3 text-xs bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold shrink-0"
+                  >
+                    Apply URL
+                  </Button>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={loading || applyingUrl !== null}
+                  className="w-full h-8 text-xs border-emerald-800/80 bg-[#06100a] hover:bg-emerald-900/40 text-emerald-200"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 mr-1.5 text-[#14ad72]" />
+                  Pick Image File from PC...
+                </Button>
+              </div>
             ) : (
-              <>
-                <Search className="h-3.5 w-3.5 mr-1" />
-                Find
-              </>
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+                  placeholder="Movie title (e.g. Inception)"
+                  className="flex-1 h-8 px-2.5 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+                />
+                <input
+                  type="text"
+                  value={yearHint}
+                  onChange={(e) => setYearHint(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+                  placeholder="Year"
+                  className="w-16 h-8 px-2 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+                />
+                <Button
+                  size="sm"
+                  onClick={handleSearch}
+                  disabled={loading || !query.trim()}
+                  className="h-8 px-3 text-xs bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold shrink-0"
+                >
+                  {loading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <>
+                      <Search className="h-3.5 w-3.5 mr-1" />
+                      Find Poster
+                    </>
+                  )}
+                </Button>
+              </div>
             )}
-          </Button>
-        </div>
-
-        {/* Custom Poster URL or Local File */}
-        <div className="flex items-center gap-1.5 pt-1 border-t border-emerald-900/50">
-          <div className="relative flex-1">
-            <Link2 className="h-3 w-3 text-emerald-500/70 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          </div>
+        </>
+      ) : subfolders.length === 0 ? (
+        /* Multi-Folder Empty / Scan View */
+        <div className="p-3 rounded-xl bg-[#0b1811] border border-emerald-900/70 space-y-2.5">
+          <span className="text-[10px] font-semibold text-emerald-400/80 uppercase tracking-wider block">
+            Select Multiple Folders
+          </span>
+          <p className="text-[11px] text-emerald-300/80 leading-relaxed">
+            Select multiple folders in Windows Explorer → right-click →{" "}
+            <strong className="text-emerald-100">Set Folder Cover (WinFlow)</strong>, or scan a parent folder below:
+          </p>
+          <div className="flex items-center gap-1.5">
             <input
               type="text"
-              value={customUrl}
-              onChange={(e) => setCustomUrl(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && customUrl.trim() && handleApply(customUrl)}
-              placeholder="Or paste custom poster URL / local path..."
-              className="w-full h-7 pl-7 pr-2 rounded-lg bg-[#06100a] border border-emerald-900/80 text-[11px] text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+              value={folderPath}
+              onChange={(e) => setFolderPath(e.target.value)}
+              placeholder="Parent folder path (e.g. D:\Movies)"
+              className="flex-1 h-8 px-2.5 rounded-lg bg-[#06100a] border border-emerald-900/80 text-xs text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
             />
+            <Button
+              size="sm"
+              onClick={handleScanParent}
+              disabled={loading || !folderPath.trim()}
+              className="h-8 px-3 text-xs bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold shrink-0"
+            >
+              {loading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <>
+                  <FolderSearch className="h-3.5 w-3.5 mr-1" />
+                  Scan Subfolders
+                </>
+              )}
+            </Button>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => customUrl.trim() && handleApply(customUrl)}
-            disabled={loading || applyingUrl !== null || !customUrl.trim()}
-            className="h-7 px-2.5 text-[10.5px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
-          >
-            Apply URL
-          </Button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleFilePicked}
-            className="hidden"
-          />
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={loading || applyingUrl !== null}
-            title="Choose a poster image file from your PC"
-            className="h-7 px-2.5 text-[10.5px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
-          >
-            <ImagePlus className="h-3 w-3 mr-1 text-[#14ad72]" />
-            File
-          </Button>
         </div>
-      </div>
+      ) : (
+        /* Multi-Folder Batch View */
+        <div className="p-3 rounded-xl bg-[#0b1811] border border-emerald-900/70 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-semibold text-emerald-100 block">
+                {subfolders.length} Folders Selected
+              </span>
+              <span className="text-[10px] text-emerald-400/70">
+                Apply a shared cover to all, auto-fetch movie posters, or pick individually.
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setSubfolders([])
+                setFolderPath("")
+                setStatusMsg(null)
+              }}
+              disabled={loading}
+              className="h-7 px-2.5 text-[11px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
+            >
+              Back
+            </Button>
+          </div>
+
+          {/* Batch Custom Cover for All Selected */}
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1">
+              <Link2 className="h-3 w-3 text-emerald-500/70 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={customUrl}
+                onChange={(e) => setCustomUrl(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && customUrl.trim() && handleApplyToAll(customUrl)}
+                placeholder="Apply image URL / path to all selected..."
+                className="w-full h-7 pl-7 pr-2 rounded-lg bg-[#06100a] border border-emerald-900/80 text-[11px] text-emerald-100 placeholder:text-emerald-600/60 focus:outline-none focus:border-[#14ad72]"
+              />
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => customUrl.trim() && handleApplyToAll(customUrl)}
+              disabled={loading || applyingUrl !== null || !customUrl.trim()}
+              className="h-7 px-2.5 text-[10.5px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
+            >
+              Apply All
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={loading || applyingUrl !== null}
+              title="Apply a local image file to all selected folders"
+              className="h-7 px-2.5 text-[10.5px] border-emerald-800 hover:bg-emerald-900/40 text-emerald-200 shrink-0"
+            >
+              <ImagePlus className="h-3 w-3 mr-1 text-[#14ad72]" />
+              File
+            </Button>
+          </div>
+
+          <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-emerald-900/50">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={handleBatchResetAll}
+              disabled={loading}
+              className="h-7 px-2 text-[11px] border-emerald-800 hover:bg-red-500/15 hover:text-red-300 text-emerald-300"
+            >
+              <RotateCcw className="h-3 w-3 mr-1" />
+              Reset All
+            </Button>
+            <Button
+              size="sm"
+              onClick={handleBatchAutoApply}
+              disabled={loading}
+              className="h-7 px-2.5 text-[11px] bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold"
+            >
+              <Sparkles className="h-3 w-3 mr-1" />
+              Auto-Apply Movie Posters
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Status / Batch Progress */}
       {batchStatus && (
@@ -397,8 +599,8 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
         </div>
       )}
 
-      {/* Poster Results Grid */}
-      {candidates.length > 0 && (
+      {/* Poster Results Grid (Single-folder Movie Poster tab) */}
+      {!isMulti && coverTab === "poster" && candidates.length > 0 && (
         <div className="grid grid-cols-4 gap-2">
           {candidates.map((c, idx) => (
             <button
@@ -432,35 +634,9 @@ export default function MoviePosterPanel({ disabled = false }: MoviePosterPanelP
       )}
 
       {/* Subfolder Batch List */}
-      {subfolders.length > 0 && (
+      {isMulti && subfolders.length > 0 && (
         <div className="p-3 rounded-xl bg-[#0b1811] border border-emerald-900/70 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[10.5px] font-semibold text-emerald-300">
-              Found {subfolders.length} subfolders
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={handleBatchResetAll}
-                disabled={loading}
-                className="h-7 px-2 text-[11px] border-emerald-800 hover:bg-red-500/15 hover:text-red-300 text-emerald-300"
-              >
-                <RotateCcw className="h-3 w-3 mr-1" />
-                Reset All
-              </Button>
-              <Button
-                size="sm"
-                onClick={handleBatchAutoApply}
-                disabled={loading}
-                className="h-7 px-2.5 text-[11px] bg-[#14ad72] hover:bg-emerald-400 text-slate-950 font-semibold"
-              >
-                <Sparkles className="h-3 w-3 mr-1" />
-                Auto-Apply Missing
-              </Button>
-            </div>
-          </div>
-          <div className="max-h-[150px] overflow-y-auto space-y-1 pr-1">
+          <div className="max-h-[165px] overflow-y-auto space-y-1 pr-1">
             {subfolders.map((s) => (
               <div
                 key={s.path}

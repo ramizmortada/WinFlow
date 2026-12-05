@@ -15,7 +15,7 @@ A fast, lightweight, and modern clipboard manager and desktop utilities companio
 - 🎨 **Screen Color Picker (`Alt + C`)**: Instant magnifying loupe that samples any pixel on your desktop and copies the `#HEX` code with one click.
 - 🎨 **Color History Filter**: Dedicated color filter tab to quickly browse, review, and copy your captured palette colors.
 - 📁 **File Explorer Right-Click Copy Names**: Context menu integration in Windows File Explorer to copy all file & folder names inside a directory or from a multi-selection (with a toggle for including/stripping file extensions).
-- 🎬 **Movie Folder Posters**: Replace folder thumbnails with HD movie posters (up to `1024×1024` via a native `IThumbnailProvider` COM extension) using IMDb search (no API key required), custom URLs, or local image files — supports single folders, multi-select bulk apply, and 1-click Reset.
+- 🖼️ **Folder Covers**: Replace any Windows folder thumbnail with HD artwork (up to `1024×1024` via a native `IThumbnailProvider` COM extension) using custom image URLs, local files, or built-in IMDb movie poster search (no API key required) — supports single folders, multi-select bulk apply, and 1-click Reset.
 - 🧩 **WinFlow Hub (Modular Launcher)**: Dedicated PowerToys-style Hub window to toggle modules On/Off, customize global shortcuts, and manage tools independently.
 - 🌑 **Black Screen Mode**: Pure-black fullscreen overlay across all monitors with hidden cursor (press any key or click anywhere to exit).
 - ⏱️ **Power / Shutdown Timer**: Schedule **Shutdown**, **Restart**, **Sleep**, **Lock**, or **Log Out** after a specific timespan (`H:M:S` or presets) or at a specific time of day, with **Graceful** and **Prevent system from going to sleep** options.

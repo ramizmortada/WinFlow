@@ -493,7 +493,7 @@ pub fn set_poster_context_menu(enabled: bool) -> Result<(), String> {
         let icon_val = format!("{},0", exe_str);
 
         let find_key = POSTER_REG_PATHS[0];
-        set_reg_sz(find_key, None, "Find Movie Poster (WinFlow)")?;
+        set_reg_sz(find_key, None, "Set Folder Cover (WinFlow)")?;
         set_reg_sz(find_key, Some("Icon"), &icon_val)?;
         set_reg_sz(find_key, Some("MultiSelectModel"), "Player")?;
         set_reg_sz(
@@ -503,7 +503,7 @@ pub fn set_poster_context_menu(enabled: bool) -> Result<(), String> {
         )?;
 
         let reset_key = POSTER_REG_PATHS[1];
-        set_reg_sz(reset_key, None, "Reset Folder Icon (WinFlow)")?;
+        set_reg_sz(reset_key, None, "Reset Folder Cover (WinFlow)")?;
         set_reg_sz(reset_key, Some("Icon"), &icon_val)?;
         set_reg_sz(reset_key, Some("MultiSelectModel"), "Player")?;
         set_reg_sz(
@@ -526,7 +526,7 @@ pub fn set_poster_context_menu(enabled: bool) -> Result<(), String> {
 
             if let Some(dll) = dll_path {
                 let dll_str = dll.to_string_lossy().to_string();
-                let _ = set_reg_sz(THUMB_CLSID_KEY, None, "WinFlow Movie Poster Thumbnail Provider");
+                let _ = set_reg_sz(THUMB_CLSID_KEY, None, "WinFlow Folder Cover Thumbnail Provider");
                 let _ = set_reg_dword(THUMB_CLSID_KEY, "DisableProcessIsolation", 1);
                 let _ = set_reg_sz(&format!(r"{}\InprocServer32", THUMB_CLSID_KEY), None, &dll_str);
                 let _ = set_reg_sz(
