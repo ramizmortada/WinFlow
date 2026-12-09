@@ -6,7 +6,6 @@ import {
   AlertCircle,
   Check,
   ClipboardList,
-  Film,
   FolderOpen,
   Keyboard,
   Minus,
@@ -19,13 +18,11 @@ import {
   RotateCcw,
   Scissors,
   Settings2,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import PowerTimerPanel from "@/components/PowerTimerPanel"
-import MoviePosterPanel from "@/components/MoviePosterPanel"
 import { formatKeyDisplayName } from "@/lib/formatters"
 import type { ExplorerSettings, ModuleFlags, ModuleId, ShutdownTimerStatus } from "@/types"
 
@@ -93,15 +90,6 @@ const MODULES: ModuleMeta[] = [
     Icon: FolderOpen,
     launchable: false,
   },
-  {
-    id: "movie_posters",
-    name: "Folder Covers",
-    tagline: "Custom folder thumbnails & movie posters",
-    description:
-      "Customize any Windows folder thumbnail using an image URL, local file, or built-in IMDb movie poster search (no API key required).",
-    Icon: Film,
-    launchable: false,
-  },
 ]
 
 export default function HubWindow() {
@@ -113,7 +101,6 @@ export default function HubWindow() {
     black_screen: true,
     power_timer: true,
     explorer_copy_names: true,
-    movie_posters: false,
   })
   const [globalShortcuts, setGlobalShortcuts] = useState<string[]>(["Alt+V"])
   const [colorPickerShortcut, setColorPickerShortcut] = useState<string>("Alt+C")
@@ -298,12 +285,10 @@ export default function HubWindow() {
         className="flex items-center justify-between px-4 py-2.5 border-b border-emerald-900/60 bg-[#091710] cursor-move"
       >
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#14ad72]/15 border border-[#14ad72]/30 text-[#14ad72]">
-            <Sparkles className="h-3.5 w-3.5" />
-          </div>
-          <span className="text-xs font-semibold tracking-wide text-emerald-50">WinFlow Hub</span>
+          <img src="/logo-on-dark.svg" alt="WinFlow" className="h-5 w-auto" />
+          <span className="text-[11px] font-medium tracking-wide text-emerald-400/80">Hub</span>
           <span className="px-1.5 py-0.5 rounded-md bg-emerald-950 border border-emerald-800/70 text-[10px] font-mono text-emerald-400">
-            v0.2.6
+            v0.2.10
           </span>
         </div>
 
@@ -667,11 +652,6 @@ export default function HubWindow() {
                     disabled={!modules.power_timer}
                     onShutdownStatusChange={setShutdownStatus}
                   />
-                )}
-
-                {/* Embedded Movie Folder Posters Panel */}
-                {currentMeta.id === "movie_posters" && (
-                  <MoviePosterPanel disabled={!modules.movie_posters} />
                 )}
               </div>
             )

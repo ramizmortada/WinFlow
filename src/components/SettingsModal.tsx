@@ -3,7 +3,6 @@ import {
   AlertCircle,
   Check,
   FolderOpen,
-  Keyboard,
   Pipette,
   Plus,
   RotateCcw,
@@ -57,8 +56,8 @@ export default function SettingsModal({
       {/* Panel Header */}
       <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-emerald-900/60 bg-[#091710]/80">
         <div className="flex items-center gap-2">
-          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-500/10 text-[#14ad72] border border-emerald-500/20">
-            <Keyboard className="h-3.5 w-3.5" />
+          <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-500/10 border border-emerald-500/20">
+            <img src="/icon.svg" alt="WinFlow" className="h-3.5 w-3.5" />
           </div>
           <div>
             <h4 className="text-xs font-semibold text-emerald-100 leading-tight">WinFlow Settings</h4>
