@@ -1,5 +1,5 @@
 import type React from "react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import {
@@ -105,10 +105,24 @@ interface Annotation {
 }
 
 const COLORS = ["#ef4444", "#14ad72", "#f59e0b", "#3b82f6", "#ffffff"]
+const SNIPPER_MODE_STORAGE_KEY = "winflow.snipper.lastMode"
+
+function getSavedCaptureMode(): CaptureMode {
+  try {
+    const saved = localStorage.getItem(SNIPPER_MODE_STORAGE_KEY)
+    if (saved === "region" || saved === "window" || saved === "fullscreen") {
+      return saved
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return "region"
+}
 
 export default function SnipperOverlay() {
   const [snapshot, setSnapshot] = useState<SnipSnapshotPayload | null>(null)
-  const [mode, setMode] = useState<CaptureMode>("region")
+  const [mode, setMode] = useState<CaptureMode>(getSavedCaptureMode)
+  const modeRef = useRef<CaptureMode>(mode)
   const [delaySecs, setDelaySecs] = useState<number>(0)
   const [selection, setSelection] = useState<Rect | null>(null)
   const [hoverWindow, setHoverWindow] = useState<Rect | null>(null)
@@ -133,9 +147,21 @@ export default function SnipperOverlay() {
 
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
   const fetchSeqRef = useRef(0)
   const [imgReady, setImgReady] = useState(0)
   const [viewportTick, setViewportTick] = useState(0)
+  const [toolbarSize, setToolbarSize] = useState<{ w: number; h: number }>({ w: 680, h: 44 })
+
+  const changeMode = (nextMode: CaptureMode) => {
+    modeRef.current = nextMode
+    setMode(nextMode)
+    try {
+      localStorage.setItem(SNIPPER_MODE_STORAGE_KEY, nextMode)
+    } catch {
+      // Ignore storage errors
+    }
+  }
 
   useEffect(() => {
     const onResize = () => setViewportTick((t) => t + 1)
@@ -164,13 +190,16 @@ export default function SnipperOverlay() {
     setActiveAnnot(null)
     setTextInput(null)
     setTool("none")
-    setMode("region")
     setBusy(false)
   }
 
   const loadSnapshot = (payload: SnipSnapshotPayload) => {
     setSnapshot(payload)
-    setSelection(null)
+    setSelection(
+      modeRef.current === "fullscreen"
+        ? { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight }
+        : null
+    )
     setHoverWindow(null)
     setIsDragging(false)
     setDragStart(null)
@@ -652,12 +681,21 @@ export default function SnipperOverlay() {
         return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
       })
       if (hit) {
-        setHoverWindow({
-          x: Math.max(0, hit.x * scaleX),
-          y: Math.max(0, hit.y * scaleY),
-          w: Math.min(window.innerWidth, hit.width * scaleX),
-          h: Math.min(window.innerHeight, hit.height * scaleY),
-        })
+        const rx = hit.x * scaleX
+        const ry = hit.y * scaleY
+        const rw = hit.width * scaleX
+        const rh = hit.height * scaleY
+        const left = Math.max(0, rx)
+        const top = Math.max(0, ry)
+        const right = Math.min(window.innerWidth, rx + rw)
+        const bottom = Math.min(window.innerHeight, ry + rh)
+        const w = right - left
+        const h = bottom - top
+        if (w > 2 && h > 2) {
+          setHoverWindow({ x: left, y: top, w, h })
+        } else {
+          setHoverWindow(null)
+        }
       } else {
         setHoverWindow(null)
       }
@@ -692,17 +730,46 @@ export default function SnipperOverlay() {
     invoke("delayed_snip_capture", { delaySeconds: secs }).catch(() => {})
   }
 
+  useLayoutEffect(() => {
+    const el = toolbarRef.current
+    if (!el) return
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    if (w > 0 && h > 0 && (Math.abs(w - toolbarSize.w) > 1 || Math.abs(h - toolbarSize.h) > 1)) {
+      setToolbarSize({ w, h })
+    }
+  }, [selection, isDragging, viewportTick, toolbarSize.w, toolbarSize.h])
+
   // Position annotation bar cleanly below (or above/inside) selection without clipping
+  const TOOLBAR_MARGIN = 12
+  const TOP_BAR_CLEARANCE = 64
+  const TOOLBAR_GAP = 8
   const toolbarPos = selection
-    ? {
-        left: Math.max(12, Math.min(window.innerWidth - 580, selection.x)),
-        top:
-          selection.y + selection.h + 52 < window.innerHeight
-            ? selection.y + selection.h + 8
-            : selection.y > 106
-            ? selection.y - 48
-            : Math.min(window.innerHeight - 52, Math.max(58, selection.y + selection.h - 48)),
-      }
+    ? (() => {
+        const vw = window.innerWidth
+        const vh = window.innerHeight
+        const tw = Math.min(toolbarSize.w, Math.max(0, vw - TOOLBAR_MARGIN * 2))
+        const th = toolbarSize.h
+
+        const maxLeft = Math.max(TOOLBAR_MARGIN, vw - tw - TOOLBAR_MARGIN)
+        const left = Math.max(TOOLBAR_MARGIN, Math.min(maxLeft, selection.x))
+
+        let desiredTop: number
+        if (selection.y + selection.h + TOOLBAR_GAP + th + TOOLBAR_MARGIN <= vh) {
+          desiredTop = selection.y + selection.h + TOOLBAR_GAP
+        } else if (selection.y - TOOLBAR_GAP - th >= TOP_BAR_CLEARANCE) {
+          desiredTop = selection.y - TOOLBAR_GAP - th
+        } else {
+          desiredTop = Math.min(
+            vh - th - TOOLBAR_MARGIN,
+            Math.max(TOP_BAR_CLEARANCE, selection.y + selection.h - th - TOOLBAR_GAP)
+          )
+        }
+
+        const maxTop = Math.max(TOOLBAR_MARGIN, vh - th - TOOLBAR_MARGIN)
+        const top = Math.max(TOOLBAR_MARGIN, Math.min(maxTop, desiredTop))
+        return { left, top }
+      })()
     : null
 
   return (
@@ -743,7 +810,7 @@ export default function SnipperOverlay() {
           <button
             key={id}
             onClick={() => {
-              setMode(id)
+              changeMode(id)
               if (id === "fullscreen") {
                 setSelection({ x: 0, y: 0, w: window.innerWidth, h: window.innerHeight })
               } else {
@@ -831,9 +898,10 @@ export default function SnipperOverlay() {
       {/* Floating Annotation & Action Bar */}
       {selection && !isDragging && toolbarPos && (
         <div
+          ref={toolbarRef}
           onMouseDown={(e) => e.stopPropagation()}
           style={{ left: toolbarPos.left, top: toolbarPos.top }}
-          className="fixed z-50 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#07130c]/95 border border-emerald-700/70 shadow-2xl backdrop-blur-xl text-emerald-100"
+          className="fixed z-50 max-w-[calc(100vw-24px)] flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#07130c]/95 border border-emerald-700/70 shadow-2xl backdrop-blur-xl text-emerald-100 overflow-x-auto"
         >
           {(
             [

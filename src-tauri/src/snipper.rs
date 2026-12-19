@@ -38,9 +38,15 @@ impl Drop for CaptureGuard {
 fn enumerate_visible_windows(offset_x: i32, offset_y: i32) -> Vec<WindowBounds> {
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-        IsWindowVisible,
+        IsWindowVisible, IsZoomed,
     };
 
     struct EnumState {
@@ -53,6 +59,18 @@ fn enumerate_visible_windows(offset_x: i32, offset_y: i32) -> Vec<WindowBounds> 
         let state = &mut *(lparam as *mut EnumState);
 
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
             return 1;
         }
 
@@ -76,8 +94,28 @@ fn enumerate_visible_windows(offset_x: i32, offset_y: i32) -> Vec<WindowBounds> 
         }
 
         let mut rect: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd, &mut rect) == 0 {
+        let dwm_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        ) == 0;
+        if !dwm_ok && GetWindowRect(hwnd, &mut rect) == 0 {
             return 1;
+        }
+
+        if IsZoomed(hwnd) != 0 {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                    rect.left = rect.left.max(mi.rcWork.left);
+                    rect.top = rect.top.max(mi.rcWork.top);
+                    rect.right = rect.right.min(mi.rcWork.right);
+                    rect.bottom = rect.bottom.min(mi.rcWork.bottom);
+                }
+            }
         }
 
         let w = rect.right - rect.left;
